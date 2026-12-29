@@ -1073,14 +1073,16 @@ function snatchUpdate(dt,me,forward){
   }
 }
 function critterUpdate(dt,me){
-  const you=[me.x,Math.max(me.z,CAVE.z0-.5)],prey=inCave(me)&&safe<=0&&!devFly&&!devClip;
+  if(guestHere()){mirrorCritters(dt,me);return;}
   critters.forEach((c,n)=>{
     if(c.off)return;
     c.stun-=dt;c.think-=dt;c.voice-=dt;
     const g=c.g;g.scale.y=c.stun>0?.5:1;
     if(c.stun>0)return;
-    const from=[g.position.x,g.position.z],range=gap(from,you);
-    const hunting=prey&&range<c.sight&&Math.abs(me.y-g.position.y)<6&&(range<4||sees(from,you));
+    const from=[g.position.x,g.position.z],aim=nearestPrey(from,me);
+    const you=aim?[aim.x,Math.max(aim.z,CAVE.z0-.5)]:[0,0],range=aim?gap(from,you):1e9;
+    const hunting=!!aim&&range<c.sight&&Math.abs(aim.y-g.position.y)<6&&(range<4||sees(from,you));
+    c.angry=hunting;
     if(hunting)c.goal=you;
     else if(gap(from,c.goal)<1)c.goal=NODE[c.haunt[Math.random()*c.haunt.length|0]];
     if(c.think<=0||gap(from,c.next)<.3){c.think=.2+n*.03;c.next=route(from,c.goal);}
@@ -1092,7 +1094,7 @@ function critterUpdate(dt,me){
     g.position.y=floorY(g.position.x,g.position.z)+c.lift+Math.sin(clock*(c.limbs.length?14:2)+n)*(c.limbs.length?.03:.18);
     c.limbs.forEach((l,i)=>l.rotation.y=Math.sin(clock*(hunting?22:9)+i*2)*.3);
     if(c.voice<=0){c.voice=hunting?1.8:6+Math.random()*4;const near=1-g.position.distanceTo(me)/22;if(near>0)c.cry(near,hunting);}
-    if(prey&&!snatch&&!god&&death===0&&range<.9&&Math.abs(me.y-g.position.y)<2)snatch={c,t:0};
+    if(caughtBy(g.position,me,.9)&&Math.abs(me.y-g.position.y)<2)snatch={c,t:0};
   });
 }
 // if your head ever gets outside the walkable space, put you back where you last were
@@ -1108,6 +1110,7 @@ function caveUpdate(dt,me){
   dark+=((inCave(me)?1:0)-dark)*Math.min(1,dt*3);
   scene.background.copy(day).lerp(night,dark);scene.fog.color.copy(scene.background);
   scene.fog.near=30-28*dark;scene.fog.far=85-68*dark;
+  if(guestHere()){mirrorCrawler(dt,me);return;}
   if(!monsterOn)return;
   stun-=dt;growl-=dt;think-=dt;sniff-=dt;
   if(trapped>0){ // stuck in a trap
@@ -1126,8 +1129,8 @@ function caveUpdate(dt,me){
   if(mode!=='chase'&&growl<=0){growl=3.5+Math.random()*2;quietGrowl(me);}
   if(stun>0){monster.scale.y=.5;return;}
   monster.scale.y=1;
-  const from=[monster.position.x,monster.position.z],you=[me.x,Math.max(me.z,CAVE.z0-.5)];
-  const prey=inCave(me)&&safe<=0&&!devFly&&!devClip,range=gap(from,you);
+  const from=[monster.position.x,monster.position.z],aim=nearestPrey(from,me);
+  const you=aim?[aim.x,Math.max(aim.z,CAVE.z0-.5)]:[0,0],prey=!!aim,range=aim?gap(from,you):1e9;
   // it only knows exactly where you are if it can see or hear you
   if(prey&&(range<5||(range<16&&sees(from,you)))){
     if(mode!=='chase'){tone('sawtooth',160,50,.9,.5);noise(400,.9,.7);}
@@ -1162,7 +1165,79 @@ function caveUpdate(dt,me){
   legs.forEach((a,i)=>a.rotation.x=Math.sin(crawl+(1-i)*Math.PI)*.4);
   jaw.rotation.x=mode==='chase'?.4+Math.sin(clock*9)*.2:.08;
   if(mode==='chase'&&growl<=0){growl=1.2;tone('sawtooth',80,38,1,.4);noise(220,1,.6);}
-  if(prey&&!snatch&&!god&&range<1.1)death=0.001;
+  if(caughtBy(monster.position,me,1.1))death=0.001;
+}
+
+// ---- shared monsters: the host's monsters are everyone's monsters ----
+// The host moves them and picks who to chase. A friend's headset only copies where they are.
+const guestHere=()=>net.on&&net.guest;
+function nearestPrey(from,me){ // the closest player the monsters are allowed to hunt
+  let best=null,near=1e9;
+  const look=p=>{if(!inCave(p))return;const d=gap(from,[p.x,p.z]);if(d<near){near=d;best=p;}};
+  if(safe<=0&&!devFly&&!devClip)look(me);
+  if(net.on&&net.hostId===net.id)for(const id in net.players){
+    const p=net.players[id];
+    if(id!==net.id&&p.h&&!p.hide)look(V(p.h[0],p.h[1],p.h[2]));
+  }
+  return best;
+}
+const caughtBy=(at,me,reach)=>inCave(me)&&safe<=0&&!devFly&&!devClip&&!god&&!snatch&&death===0&&gap([at.x,at.z],[me.x,Math.max(me.z,CAVE.z0-.5)])<reach;
+function stunMonster(i,time){ // 0 is the Crawler, then the Skitter and Wailer
+  if(i===0)stun=Math.max(stun,time);else critters[i-1].stun=Math.max(critters[i-1].stun,time);
+  if(guestHere())netSend({k:'stun',i,s:time});
+}
+function packMonsters(){
+  const one=(g,off,stunned,angry,held)=>[...spotOf(g.position),round2(g.rotation.y),off?1:0,stunned?1:0,angry?1:0,held?1:0];
+  return [one(monster,!monsterOn,stun>0,mode==='chase',trapped>0),...critters.map(c=>one(c.g,c.off,c.stun>0,c.angry,false))];
+}
+function follow(g,to,dt){ // glide to where the host says it is; returns how far it moved
+  const goal=V(to[0],to[1],to[2]);
+  if(g.position.distanceTo(goal)>4){g.position.copy(goal);g.rotation.y=to[3];return 0;}
+  const was=g.position.clone();g.position.lerp(goal,Math.min(1,12*dt));
+  g.rotation.y+=Math.atan2(Math.sin(to[3]-g.rotation.y),Math.cos(to[3]-g.rotation.y))*Math.min(1,12*dt);
+  return was.distanceTo(g.position);
+}
+function mirrorCrawler(dt,me){
+  const w=net.world||{},to=w.m&&w.m[0],spots=w.t||[];
+  while(traps.length>spots.length)scene.remove(traps.pop()); // traps lie where the host has them
+  spots.forEach((p,i)=>{if(!traps[i])traps.push(makeTrap(V(p[0],p[1],p[2])));else traps[i].position.set(p[0],p[1],p[2]);});
+  if(!to)return;
+  const [,,,,off,stunned,angry,held]=to;
+  if(monsterOn!==!off){setMonster(!off);crawlerB.draw(...onOff('Crawler',monsterOn));}
+  if(off)return;
+  const move=follow(monster,to,dt);crawl+=move*5;growl-=dt;
+  if(held){if(!cage)cage=makeTrap(V(to[0],to[1]-.65,to[2]));trapped=5;}
+  else if(cage){scene.remove(cage);cage=null;trapped=0;}
+  monster.scale.y=stunned&&!held?.5:1;
+  if(angry&&mode!=='chase'){tone('sawtooth',160,50,.9,.5);noise(400,.9,.7);}
+  mode=angry?'chase':'patrol';
+  if(angry&&growl<=0){growl=1.2;tone('sawtooth',80,38,1,.4);noise(220,1,.6);}
+  else if(growl<=0){growl=3.5+Math.random()*2;quietGrowl(me);}
+  const stepNow=Math.floor(crawl/Math.PI);
+  if(stepNow!==monster.userData.step){
+    monster.userData.step=stepNow;
+    const near=1-me.distanceTo(monster.position)/18;
+    if(near>0){noise(350,.14,.6*near);noise(4000,.06,.15*near);}
+  }
+  claws.forEach((a,i)=>a.rotation.x=Math.sin(crawl+i*Math.PI)*.45);
+  legs.forEach((a,i)=>a.rotation.x=Math.sin(crawl+(1-i)*Math.PI)*.4);
+  jaw.rotation.x=angry||held?.4+Math.sin(clock*9)*.2:.08;
+  if(!stunned&&!held&&caughtBy(monster.position,me,1.1))death=0.001;
+}
+function mirrorCritters(dt,me){
+  const m=net.world&&net.world.m;
+  if(!m)return;
+  critters.forEach((c,n)=>{
+    const to=m[n+1];if(!to)return;
+    const [,,,,off,stunned,angry]=to;
+    if(!!c.off!==!!off){setCritter(c,!off);critterButtons[n]();}
+    if(off)return;
+    follow(c.g,to,dt);c.voice-=dt;c.g.scale.y=stunned?.5:1;
+    if(stunned)return;
+    c.limbs.forEach((l,i)=>l.rotation.y=Math.sin(clock*(angry?22:9)+i*2)*.3);
+    if(c.voice<=0){c.voice=angry?1.8:6+Math.random()*4;const near=1-c.g.position.distanceTo(me)/22;if(near>0)c.cry(near,!!angry);}
+    if(caughtBy(c.g.position,me,.9)&&Math.abs(me.y-c.g.position.y)<2)snatch={c,t:0};
+  });
 }
 
 // ---- death scene: the monster pulls your head off ----
@@ -1239,8 +1314,8 @@ function boomFx(p){
 }
 function explode(p){
   boomFx(p);
-  for(const c of critters)if(p.distanceTo(c.g.position)<BLAST)c.stun=8;
-  if(p.distanceTo(monster.position)<BLAST){stun=8;tone('square',300,60,.6,.3);}
+  critters.forEach((c,i)=>{if(p.distanceTo(c.g.position)<BLAST)stunMonster(i+1,8);});
+  if(p.distanceTo(monster.position)<BLAST){stunMonster(0,8);tone('square',300,60,.6,.3);}
   for(const m of rivals)if(m.position.distanceTo(p)<BLAST){die(m);tags++;kills++;coins+=10;}
   drawSign();
 }
@@ -1458,7 +1533,7 @@ function gearUpdate(dt,head){
   const t=!!(pad&&pad.buttons[0]&&pad.buttons[0].pressed);
   if(t&&!left.trigger&&!busy&&inv.trap>0){
     inv.trap--;
-    traps.push(makeTrap(V(head.x,Math.max(floorAt(head),rig.position.y+SINK),head.z)));
+    {const at=V(head.x,Math.max(floorAt(head),rig.position.y+SINK),head.z);if(guestHere())netSend({k:'trap',p:spotOf(at)});else traps.push(makeTrap(at));}
     tone('square',300,600,.2,.4);save();
   }
   if(left)left.trigger=t;
@@ -1832,10 +1907,12 @@ function setCritter(c,on){
   if(on){const p=NODE[c.home];c.g.position.set(p[0],floorY(...p)+c.lift,p[1]);c.goal=p;c.next=p;safe=Math.max(safe,3);}
   else c.g.position.set(0,-100,0);
 }
-const crawlerB=card(.2,.062,-.39,.125,'Crawler: on','#1f8a4c',()=>{setMonster(!monsterOn);crawlerB.draw(...onOff('Crawler',monsterOn));});
+const crawlerB=card(.2,.062,-.39,.125,'Crawler: on','#1f8a4c',()=>{if(guestHere()){netSend({k:'mon',i:0,on:!monsterOn});return;}setMonster(!monsterOn);crawlerB.draw(...onOff('Crawler',monsterOn));});
+const critterButtons=[];
 critters.forEach((c,i)=>{
   const name=c.kind==='spider'?'Skitter':'Wailer';
-  const b=card(.2,.062,-.39,.053-i*.072,name+': on','#1f8a4c',()=>{setCritter(c,!!c.off);b.draw(...onOff(name,!c.off));});
+  const b=card(.2,.062,-.39,.053-i*.072,name+': on','#1f8a4c',()=>{if(guestHere()){netSend({k:'mon',i:i+1,on:!!c.off});return;}setCritter(c,!!c.off);b.draw(...onOff(name,!c.off));});
+  critterButtons[i]=()=>b.draw(...onOff(name,!c.off));
 });
 const godB=card(.2,.062,-.39,-.107,'God: off','#39404d',()=>{god=!god;godB.draw(...onOff('God',god));});
 
@@ -2599,6 +2676,12 @@ function hostAct(a){
     loose.push({m,type:a.type,v:V(...a.v),life:180,owner:a.from});
   }
   if(a.k==='clear')clearLoose();
+  if(a.k==='stun')stunMonster(a.i,a.s);
+  if(a.k==='trap')traps.push(makeTrap(V(a.p[0],a.p[1],a.p[2])));
+  if(a.k==='mon'){
+    if(a.i===0){setMonster(a.on);crawlerB.draw(...onOff('Crawler',monsterOn));}
+    else{setCritter(critters[a.i-1],a.on);critterButtons[a.i-1]();}
+  }
 }
 function hostHolds(){ // ore in a guest's hand follows that hand
   for(const id in net.players){
@@ -2624,6 +2707,7 @@ function publishWorld(){ // only what changed since last time is sent
     const by=o.by||(o.held?net.id:'');
     now['o/'+o.id]=[o.type,...spotOf(o.m.position),o.n||1,by];
   }
+  now.m=packMonsters();now.t=traps.map(t=>spotOf(t.position));
   now.v=veins.map(v=>v.wait>0?'x':String(v.hits)).join('');
   for(const k in now){const s=JSON.stringify(now[k]);if(net.sent[k]!==s){changes[k]=now[k];net.sent[k]=s;}}
   for(const k in net.sent)if(!(k in now)){changes[k]=null;delete net.sent[k];}
@@ -2729,7 +2813,7 @@ function myState(head,look){
   };
   const sideOf=h=>h&&h.src?(h.src.handedness==='right'?1:0):-1;
   const mm=matchState();
-  return {...(mm?{mm}:{}),n:myName(),s:++net.count,h:[...spotOf(head),round2(Math.atan2(-look.x,-look.z))],l:hand('left'),r:hand('right'),
+  return {...(mm?{mm}:{}),...(safe>0||god||devFly||devClip?{hide:1}:{}),n:myName(),s:++net.count,h:[...spotOf(head),round2(Math.atan2(-look.x,-look.z))],l:hand('left'),r:hand('right'),
     g:sideOf(hands[holder]),k:sideOf(pickHand),
     hold:net.guest?hands.filter(h=>h.chunk&&h.chunk.id).map(h=>[h.chunk.id,...spotOf(h.chunk.m.position)]):[]};
 }
@@ -3192,7 +3276,7 @@ function matchState(){ // what your friend is told about your game
   if(!game.vs||game.stage==='lobby')return null;
   const out={st:'play',id:game.vs.id,role:game.vs.role};
   if(game.vs.role==='m'){
-    Object.assign(out,{t:round2(game.time),eaten:game.eaten,over:game.stage==='over',won:!!game.won,caught:game.caught});
+    Object.assign(out,{t:round2(game.time),eaten:game.eaten,over:game.stage==='over',won:!!game.won,caught:game.caught,grab:game.grabbing||0});
     if(game.fx)out.fx=game.fx;
     out.b=bots.map(b=>[...spotOf(b.m.position),round2(b.m.rotation.x),round2(b.m.rotation.y),round2(b.m.rotation.z),round2(b.m.scale.x),round2(b.m.scale.y),b.dead?1:0]);
   }
@@ -3243,19 +3327,25 @@ function catchRunner(dt){
     if(!runnerMark)runnerMark=silhouette();
     runnerMark.position.copy(a.body.position);runnerMark.position.y-=.05;runnerMark.quaternion.copy(a.body.quaternion);runnerMark.visible=game.show>0;
   }
+  // A grip on your friend sticks until you let go, so your hands stay on while you pull them apart.
+  const spots=[a.head.position,a.body.position,a.body.position.clone().add(V(0,-.3,0))];
   const holding=hands.filter(h=>{
-    const pad=h.src&&h.src.gamepad;
-    return pad&&pad.buttons[1]&&pad.buttons[1].pressed&&Math.min(h.mesh.position.distanceTo(a.head.position),h.mesh.position.distanceTo(a.body.position))<.45;
+    const pad=h.src&&h.src.gamepad,down=!!(pad&&pad.buttons[1]&&pad.buttons[1].pressed);
+    const near=Math.min(...spots.map(p=>h.mesh.position.distanceTo(p)));
+    if(!down||near>2.5)h.onFriend=false;
+    else if(!h.onFriend&&near<.5){h.onFriend=true;tone('square',300,180,.1,.4);buzzHand(h,.8,90);}
+    return h.onFriend;
   });
+  game.grabbing=holding.length;
   if(holding.length<2){game.gap=null;game.pull=0;return;}
   const gapNow=holding[0].mesh.position.distanceTo(holding[1].mesh.position);
-  if(game.gap===null)game.gap=gapNow;
+  game.gap=game.gap===null?gapNow:Math.min(game.gap,gapNow);
   const stretch=Math.max(0,gapNow-game.gap);
-  game.pull=Math.max(0,game.pull+(stretch>.3?dt:-dt*2));
+  game.pull=Math.max(0,game.pull+(stretch>.25?dt:-dt*2));
   holding.forEach(h=>buzzHand(h,Math.min(1,.2+stretch*2),30));
-  if(game.pull>.45){
-    game.caught=true;coins+=50;drawSign();save();
-    ripApart(a.body.position);holding.forEach(h=>buzzHand(h,1,150));
+  if(game.pull>.3){
+    game.caught=true;game.grabbing=0;coins+=50;drawSign();save();
+    ripApart(a.body.position);holding.forEach(h=>{h.onFriend=false;buzzHand(h,1,150);});
   }
 }
 function ripApart(at){ // two halves of a monkey fly off
@@ -3298,6 +3388,9 @@ function runnerUpdate(dt,head,look){
       game.drag-=dt;
       const a=avatars[game.vs.partner];
       if(game.drag>0&&a){const to=a.body.position.clone().sub(head);to.y=0;if(to.length()>.8){to.normalize();rig.position.addScaledVector(to,2.5*dt);}}
+      if(m.grab&&!m.caught&&!game.caught){ // the monster has hold of you: you can't get away
+        knockT=Math.max(knockT,.3);vel.x=vel.z=0;game.held=.3;hands.forEach(h=>buzzHand(h,.5,30));
+      }else game.held=0;
       if(m.caught&&!game.caught){game.caught=true;hudWait=0;ripApart(head);hands.forEach(h=>buzzHand(h,1,300));}
       if(m.over){
         game.stage='over';game.won=m.won;game.after=6;hudWait=0;tone('sine',600,1200,.6,.5);
@@ -3307,7 +3400,7 @@ function runnerUpdate(dt,head,look){
     if(hudWait<=0){
       hudWait=.25;const t=Math.max(0,Math.ceil(game.time));
       hudA.draw(Math.floor(t/60)+':'+String(t%60).padStart(2,'0')+(game.caught?'   CAUGHT':'   Hide!'),game.caught?'#a12a2a':'#14213d');
-      hudB.draw(game.caught?'Watch until the round ends':knockT>0?'You are stuck!':'Survive to win 50 C','#4b2a7a');
+      hudB.draw(game.caught?'Watch until the round ends':game.held>0?'The monster has you!':knockT>0?'You are stuck!':'Survive to win 50 C','#4b2a7a');
     }
   }else{
     game.after-=dt;
@@ -3670,8 +3763,8 @@ renderer.setAnimationLoop((time,frame)=>{
           q.m.position.copy(prev);tone('sine',700,1100,.04,.12);
         }else{done=true;if(q.warp&&!game&&warpWait<=0){warpWait=.6;warpTo=prev;}}
       }
-      else if(critters.some(c=>q.m.position.distanceTo(c.g.position)<.7&&(c.stun=q.freeze?10:2))){done=true;}
-      else if(q.m.position.distanceTo(monster.position)<1){done=true;stun=Math.max(stun,q.freeze?10:1);}
+      else if(critters.some(c=>q.m.position.distanceTo(c.g.position)<.7&&(stunMonster(critters.indexOf(c)+1,q.freeze?10:2),true))){done=true;}
+      else if(q.m.position.distanceTo(monster.position)<1){done=true;stunMonster(0,q.freeze?10:1);}
       else for(const m of rivals)if(q.m.position.distanceTo(m.position)<q.r){
         die(m);
         tags++;kills++;coins+=10;done=true;drawSign();break;
